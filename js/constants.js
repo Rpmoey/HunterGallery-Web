@@ -26,3 +26,9 @@ export const DEFAULT_TIMER_MINUTES = 30;
 export const DEFAULT_CUSTOM_TIMER = 25;
 export const DEFAULT_VOLUME = 1.0;
 export const DEFAULT_SPEED = 1.0;
+
+/** أقصى تعزيز للصوت (300% = 3 أضعاف) عن طريق محرك الصوت مع Limiter يمنع التشويش. */
+export const MAX_VOLUME = 3.0;
+
+/** اختصارات تعزيز الصوت (نسبة مئوية). */
+export const VOLUME_PRESETS = [100, 150, 200, 300];

@@ -11,6 +11,7 @@ import { openTrim } from './trim.js';
 import { Player } from './player.js';
 import {
   DEFAULT_BRIGHTNESS, DEFAULT_TIMER_MINUTES, DEFAULT_CUSTOM_TIMER, DEFAULT_SPEED,
+  DEFAULT_VOLUME, MAX_VOLUME,
 } from './constants.js';
 
 const MAX_TIMER_MINUTES = 720;
@@ -38,7 +39,7 @@ const state = {
   lockScreen: true,
   fadeOut: true,
   // تفضيلات المشغّل المحفوظة
-  prefs: { brightness: DEFAULT_BRIGHTNESS, speed: DEFAULT_SPEED, zoomToFill: false },
+  prefs: { brightness: DEFAULT_BRIGHTNESS, speed: DEFAULT_SPEED, zoomToFill: false, volume: DEFAULT_VOLUME },
   lastPlaylist: [],      // [{id, trim}]
   player: null,
   busy: false,
@@ -60,7 +61,8 @@ const fileInput = $('#file-input');
 // كشف دعم التحكم في مستوى الصوت (على iOS مش مدعوم)
 // ---------------------------------------------------------------------------
 
-function detectVolumeSupport() {
+function detectNativeVolumeSupport() {
+  // على iOS Safari خاصية volume للفيديو للقراءة فقط (بترجع 1 دايمًا).
   try {
     const v = document.createElement('video');
     v.volume = 0.5;
@@ -69,7 +71,15 @@ function detectVolumeSupport() {
     return false;
   }
 }
-const volumeSupported = detectVolumeSupport();
+
+function detectWebAudioSupport() {
+  // Web Audio بيسمح بالتحكم في الصوت والتعزيز والتلاشي حتى على الآيفون.
+  return !!(window.AudioContext || window.webkitAudioContext);
+}
+
+const nativeVolumeSupported = detectNativeVolumeSupport();
+const webAudioSupported = detectWebAudioSupport();
+const volumeSupported = nativeVolumeSupported || webAudioSupported;
 
 // ---------------------------------------------------------------------------
 // الإعدادات المحفوظة
@@ -103,6 +113,11 @@ function loadPrefs() {
   const speed = Number(db.loadSetting('speed', DEFAULT_SPEED));
   state.prefs.speed = clamp(Number.isFinite(speed) ? speed : DEFAULT_SPEED, 0.25, 2);
   state.prefs.zoomToFill = db.loadSetting('zoomToFill', false) === true;
+  const volumeStored = db.loadSetting('volume', DEFAULT_VOLUME);
+  const volume = Number(volumeStored);
+  state.prefs.volume = volumeStored != null && Number.isFinite(volume)
+    ? clamp(volume, 0, MAX_VOLUME)
+    : DEFAULT_VOLUME;
 
   const saved = db.loadSetting(PLAYLIST_KEY, []);
   if (Array.isArray(saved)) {
@@ -139,6 +154,8 @@ const app = {
   playerEl,
   overlayRoot,
   volumeSupported,
+  nativeVolumeSupported,
+  webAudioSupported,
   actions: {},
   s: () => S(),
   getPlaybackPrefs: () => state.prefs,
@@ -146,6 +163,7 @@ const app = {
     if (key === 'brightness') state.prefs.brightness = clamp(Number(value), 0.01, 1);
     else if (key === 'speed') state.prefs.speed = clamp(Number(value), 0.25, 2);
     else if (key === 'zoomToFill') state.prefs.zoomToFill = !!value;
+    else if (key === 'volume') state.prefs.volume = clamp(Number(value), 0, MAX_VOLUME);
     else return;
     db.saveSetting(key, state.prefs[key]);
   },
@@ -191,6 +209,8 @@ function setScreen(name) {
   galleryEl.hidden = name !== 'gallery';
   setupEl.hidden = name !== 'setup';
   playerEl.hidden = name !== 'player';
+  // وقت التشغيل المشغّل بياخد الشاشة كلها (مش عمود الموبايل بعرض 560px).
+  document.body.classList.toggle('player-open', name === 'player');
   if (name === 'gallery') window.scrollTo(0, 0);
 }
 
@@ -799,6 +819,18 @@ async function boot() {
   // Service Worker (يعمل على HTTPS أو localhost فقط)
   if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
     try {
+      const hadController = !!navigator.serviceWorker.controller;
+      const bootedAt = Date.now();
+      let swReloaded = false;
+      navigator.serviceWorker.addEventListener('controllerchange', () => {
+        // أول تثبيت مش محتاج إعادة تحميل. لكن لو نسخة جديدة أخدت مكان القديمة،
+        // نعمل تحديث مرة واحدة عشان المستخدم يشوف أحدث الملفات فورًا (طالما مفيش تشغيل شغال).
+        if (!hadController || swReloaded) return;
+        if (Date.now() - bootedAt > 20000) return;
+        if (state.player || document.getElementById('p-root')) return;
+        swReloaded = true;
+        try { window.location.reload(); } catch (_) { /* ignore */ }
+      });
       navigator.serviceWorker.register('./sw.js').catch(() => { /* ignore */ });
     } catch (_) { /* ignore */ }
   }

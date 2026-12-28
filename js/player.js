@@ -5,7 +5,9 @@
 import {
   esc, formatDuration, formatCountdown, formatSpeed, icon, clamp, paintRange,
 } from './util.js';
-import { SPEED_STEPS, FADE_WINDOW_MS, BRIGHTNESS_PRESETS } from './constants.js';
+import {
+  SPEED_STEPS, FADE_WINDOW_MS, BRIGHTNESS_PRESETS, MAX_VOLUME, VOLUME_PRESETS,
+} from './constants.js';
 
 function shuffledIndices(count) {
   const list = [];
@@ -42,14 +44,21 @@ export class Player {
     this.timerTotalMs = Math.max(0, Number(config.timerMinutes) || 0) * 60000;
     this.fadeEnabled = !!config.fadeOut && this.timerTotalMs > 0;
     this.lockAtEnd = !!config.lockScreen;
+    this.nativeVolumeSupported = !!app.nativeVolumeSupported;
     this.volumeSupported = !!app.volumeSupported;
 
-    const prefs = app.getPlaybackPrefs ? app.getPlaybackPrefs() : { brightness: 0.35, speed: 1, zoomToFill: false };
+    const prefs = app.getPlaybackPrefs ? app.getPlaybackPrefs() : { brightness: 0.35, speed: 1, zoomToFill: false, volume: 1 };
     this.brightness = clamp(Number(config.startBrightness ?? prefs.brightness ?? 0.35), 0.01, 1);
     this.speed = clamp(Number(prefs.speed ?? 1), 0.25, 2);
     this.zoomToFill = !!prefs.zoomToFill;
-    this.volume = 1.0;
-    this.lastNonZeroVolume = 1.0;
+    const startVolume = Number(prefs.volume);
+    this.volume = clamp(Number.isFinite(startVolume) ? startVolume : 1, 0, MAX_VOLUME);
+    this.lastNonZeroVolume = this.volume > 0.005 ? this.volume : 1.0;
+
+    // محرك الصوت (Web Audio): تحكم كامل + تعزيز لحد 300% + تلاشي، وبيشتغل كمان على الآيفون.
+    this.audio = null;
+    this.audioState = 'idle'; // idle | ready | failed
+    this.nativeVideoFs = false;
 
     // حالة التشغيل
     this.queue = this.mode === 'shuffle' ? shuffledIndices(this.entries.length) : this.entries.map((_, i) => i);
@@ -87,7 +96,7 @@ export class Player {
     this.hideTimer = 0;
     this.hintTimer = 0;
     this.singleTapTimer = 0;
-    this.hideTimer = 0;
+    this.boHintTimer = 0;
     this.lastTap = null;
 
     this._buildDom();
@@ -124,6 +133,7 @@ export class Player {
             <div class="m2" id="p-meta2"></div>
             <div class="timer-chip off" id="p-timer-chip">${icon('timer', 13)}<span id="p-timer-text"></span></div>
           </div>
+          <button class="icon-btn glass" type="button" id="p-fs" aria-label="${esc(s.fullscreen)}" aria-pressed="false">${icon('fullscreen', 19)}</button>
         </div>
 
         <div class="player-center">
@@ -161,7 +171,9 @@ export class Player {
         </button>
       </div>
 
-      <div class="player-blackout" id="p-blackout" hidden aria-label="${esc(s.endedTitle)}"></div>
+      <div class="player-blackout" id="p-blackout" hidden aria-label="${esc(s.endedTitle)}">
+        <span class="bo-hint" id="p-blackout-hint"></span>
+      </div>
 
       <div class="player-dialog" id="p-dialog" hidden>
         <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="p-dialog-title">
@@ -189,6 +201,7 @@ export class Player {
     this.toastText = root.querySelector('#p-toast-text');
     this.controlsEl = root.querySelector('#p-controls');
     this.exitBtn = root.querySelector('#p-exit');
+    this.fsBtn = root.querySelector('#p-fs');
     this.meta1 = root.querySelector('#p-meta1');
     this.meta2 = root.querySelector('#p-meta2');
     this.timerChip = root.querySelector('#p-timer-chip');
@@ -210,6 +223,7 @@ export class Player {
     this.endedEl = root.querySelector('#p-ended');
     this.endedBackBtn = root.querySelector('#p-ended-back');
     this.blackoutEl = root.querySelector('#p-blackout');
+    this.blackoutHint = root.querySelector('#p-blackout-hint');
     this.dialogEl = root.querySelector('#p-dialog');
     this.exitStayBtn = root.querySelector('#p-exit-stay');
     this.exitConfirmBtn = root.querySelector('#p-exit-confirm');
@@ -232,6 +246,7 @@ export class Player {
     };
     this.onPlaying = () => {
       if (this.ended || this.cleanedUp) return;
+      this._resumeAudio();
       this.isPlaying = true;
       this.buffering = false;
       this.consecutiveErrors = 0;
@@ -242,6 +257,7 @@ export class Player {
     };
     this.onPlay = () => {
       if (this.ended || this.cleanedUp) return;
+      this._resumeAudio();
       this.isPlaying = true;
       this._paintTransport();
       this._scheduleAutoHide();
@@ -289,6 +305,27 @@ export class Player {
     v.addEventListener('error', this.onError);
     v.addEventListener('timeupdate', this.onTimeUpdate);
 
+    // ملء الشاشة: Fullscreen API على أندرويد/الكمبيوتر، ومشغّل الفيديو الأصلي على آيفون.
+    this.onFullscreenChange = () => this._paintFullscreen();
+    document.addEventListener('fullscreenchange', this.onFullscreenChange);
+    document.addEventListener('webkitfullscreenchange', this.onFullscreenChange);
+    this.onNativeFsBegin = () => {
+      this.nativeVideoFs = true;
+      this._paintFullscreen();
+    };
+    this.onNativeFsEnd = () => {
+      this.nativeVideoFs = false;
+      this._paintFullscreen();
+      if (!this.ended && !this.cleanedUp) {
+        this._applyZoom();
+        this._applyBrightness();
+        this._applyVolumeNow();
+        this._revealControls(true);
+      }
+    };
+    v.addEventListener('webkitbeginfullscreen', this.onNativeFsBegin);
+    v.addEventListener('webkitendfullscreen', this.onNativeFsEnd);
+
     // نقرات عامة: ضغطة واحدة = إظهار/إخفاء الأدوات، ضغطتين = إيقاف/تشغيل
     this.onRootClick = (ev) => this._onRootClick(ev);
     this.root.addEventListener('click', this.onRootClick);
@@ -304,12 +341,20 @@ export class Player {
     this.onNextClick = () => { this._closeToolPanel(); this.next(); this._bumpControls(); };
     this.onBack10Click = () => { this.seekBy(-10); this._bumpControls(); };
     this.onFwd10Click = () => { this.seekBy(10); this._bumpControls(); };
-    this.onFitClick = () => { this._closeToolPanel(); this.toggleZoom(); this._bumpControls(); };
+    this.onFitClick = () => {
+      this._closeToolPanel();
+      const zoomed = this.toggleZoom();
+      // زر "تكبير" بيكبّر الفيديو لملء الشاشة، ويطلب ملء الشاشة الحقيقي كمان.
+      if (zoomed) this.enterFullscreen();
+      this._bumpControls();
+    };
     this.onSpeedClick = () => { this._closeToolPanel(); this.cycleSpeed(); this._bumpControls(); };
     this.onBrightClick = () => { this.setTool('brightness'); };
     this.onVolClick = () => { this.setTool('volume'); };
+    this.onFsClick = () => { this._closeToolPanel(); this.toggleFullscreen(); this._bumpControls(); };
 
     this.exitBtn.addEventListener('click', this.onExitClick);
+    this.fsBtn.addEventListener('click', this.onFsClick);
     this.exitStayBtn.addEventListener('click', this.onStayClick);
     this.exitConfirmBtn.addEventListener('click', this.onConfirmClick);
     this.endedBackBtn.addEventListener('click', this.onEndedBackClick);
@@ -349,6 +394,8 @@ export class Player {
     this.onPanelClick = (ev) => {
       const preset = ev.target.closest('[data-pct]');
       if (preset) { this.setBrightnessPct(Number(preset.dataset.pct)); return; }
+      const volPreset = ev.target.closest('[data-vol]');
+      if (volPreset) { this.setVolumePct(Number(volPreset.dataset.vol)); return; }
       if (ev.target.closest('#tp-mute')) { this.toggleMute(); return; }
       if (ev.target.closest('#tp-close')) { this._closeToolPanel(); this._bumpControls(); }
     };
@@ -359,6 +406,7 @@ export class Player {
     this.onVisibility = () => {
       if (this.ended || this.cleanedUp) return;
       if (document.visibilityState === 'visible') {
+        this._resumeAudio();
         if (this.isPlaying) {
           this.requestWakeLock();
           this._startRaf();
@@ -378,6 +426,10 @@ export class Player {
         if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'BUTTON') return;
         ev.preventDefault();
         this.togglePlayPause();
+      } else if (ev.key === 'f' || ev.key === 'F') {
+        const tag = (ev.target && ev.target.tagName) || '';
+        if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+        this.toggleFullscreen();
       }
     };
     document.addEventListener('visibilitychange', this.onVisibility);
@@ -401,6 +453,8 @@ export class Player {
 
     this._applyBrightness();
     this._applyZoom();
+    this._initAudio();
+    this._paintFullscreen();
     this._paintTools();
     this._paintMeta();
     this._paintHint();
@@ -409,6 +463,8 @@ export class Player {
     this._paintProgressUi(0);
     this.setupMediaSession();
     this.requestWakeLock();
+    // ملء الشاشة الحقيقي مع بداية التشغيل (على الآيفون: من زر ملء الشاشة عشان مشغّل الفيديو الأصلي).
+    this.enterFullscreen({ auto: true });
     this._loadCurrent(true);
 
     this.intervalId = setInterval(() => {
@@ -490,6 +546,7 @@ export class Player {
     try { v.currentTime = startMs / 1000; } catch (_) { /* مش مشكلة */ }
     this._applyVolumeNow();
     try { v.playbackRate = this.speed; } catch (_) { /* يتظبط بعد التحميل */ }
+    this._resumeAudio();
 
     // play() جوه نفس مهمة الضغطة على "ابدأ التشغيل" عشان iOS يسمح بالصوت.
     try {
@@ -535,6 +592,7 @@ export class Player {
 
     try { v.playbackRate = this.speed; } catch (_) { /* ignore */ }
     this._applyVolumeNow();
+    this._resumeAudio();
 
     // لو المتصفح وقف التشغيل التلقائي قبل التحميل، نحاول تاني (هيشتغل بعد أول لمسة).
     if (v.paused && !this.ended) {
@@ -739,6 +797,7 @@ export class Player {
     const token = this.loadToken;
     try { v.playbackRate = this.speed; } catch (_) { /* ignore */ }
     this._applyVolumeNow();
+    this._resumeAudio();
     try {
       const p = v.play();
       if (p && typeof p.catch === 'function') {
@@ -789,12 +848,129 @@ export class Player {
     this.zoomToFill = !this.zoomToFill;
     this.app.setPlaybackPref('zoomToFill', this.zoomToFill);
     this._applyZoom();
+    return this.zoomToFill;
   }
 
   _applyZoom() {
     this.stage.classList.toggle('zoom', this.zoomToFill);
     this._paintFit();
   }
+
+  // ---- ملء الشاشة الحقيقي ----
+  // أندرويد/كمبيوتر: Fullscreen API على الصفحة كلها.
+  // آيفون: Fullscreen API مش مدعوم، فبنستخدم مشغّل الفيديو الأصلي (webkitEnterFullscreen) اللي بيملا الشاشة ويدعم التدوير.
+
+  _fullscreenElement() {
+    return document.fullscreenElement || document.webkitFullscreenElement || null;
+  }
+
+  get isElementFullscreen() {
+    return !!this._fullscreenElement();
+  }
+
+  _elementFullscreenSupported() {
+    try {
+      const enabled = document.fullscreenEnabled === true || document.webkitFullscreenEnabled === true;
+      const root = document.documentElement;
+      return !!(enabled && root && (root.requestFullscreen || root.webkitRequestFullscreen));
+    } catch (_) { return false; }
+  }
+
+  _nativeVideoFullscreenSupported() {
+    return !!(this.vid && typeof this.vid.webkitEnterFullscreen === 'function');
+  }
+
+  /** مشغّل الفيديو الأصلي ده احتياطي للآيفون/الأندرويد بس (لو Fullscreen API مش متاح أو مرفوض على لمس). */
+  _nativeFallbackAllowed() {
+    if (!this._nativeVideoFullscreenSupported()) return false;
+    if (!this._elementFullscreenSupported()) return true;
+    try {
+      return !!(window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
+    } catch (_) { return false; }
+  }
+
+  _enterNativeVideoFullscreen() {
+    if (!this._nativeVideoFullscreenSupported()) return false;
+    try {
+      this.nativeVideoFs = true;
+      this.vid.webkitEnterFullscreen();
+      this._paintFullscreen();
+      return true;
+    } catch (_) {
+      this.nativeVideoFs = false;
+      return false;
+    }
+  }
+
+  /** يدخل ملء الشاشة. auto=true معناها مع بداية التشغيل من غير مشغّل الفيديو الأصلي على الآيفون. */
+  enterFullscreen(opts = {}) {
+    const auto = !!(opts && opts.auto);
+    if (this.cleanedUp || this.ended) return Promise.resolve(false);
+    if (this.isElementFullscreen || this.nativeVideoFs) return Promise.resolve(true);
+
+    if (this._elementFullscreenSupported()) {
+      try {
+        const root = document.documentElement;
+        const fn = root.requestFullscreen || root.webkitRequestFullscreen;
+        const res = fn.call(root);
+        if (res && typeof res.then === 'function') {
+          return res
+            .then(() => { this._paintFullscreen(); return true; })
+            .catch(() => {
+              this._paintFullscreen();
+              return (!auto && this._nativeFallbackAllowed()) ? this._enterNativeVideoFullscreen() : false;
+            });
+        }
+        this._paintFullscreen();
+        return Promise.resolve(true);
+      } catch (_) {
+        return Promise.resolve((!auto && this._nativeFallbackAllowed()) ? this._enterNativeVideoFullscreen() : false);
+      }
+    }
+
+    if (!auto && this._nativeFallbackAllowed() && this._enterNativeVideoFullscreen()) return Promise.resolve(true);
+    return Promise.resolve(false);
+  }
+
+  exitFullscreen() {
+    if (this.nativeVideoFs) {
+      try { if (this.vid && typeof this.vid.webkitExitFullscreen === 'function') this.vid.webkitExitFullscreen(); } catch (_) { /* ignore */ }
+      this.nativeVideoFs = false;
+      this._paintFullscreen();
+      return Promise.resolve();
+    }
+    const el = this._fullscreenElement();
+    if (el) {
+      try {
+        const fn = document.exitFullscreen || document.webkitExitFullscreen;
+        const res = fn.call(document);
+        if (res && typeof res.catch === 'function') res.catch(() => {});
+      } catch (_) { /* ignore */ }
+    }
+    return Promise.resolve();
+  }
+
+  async toggleFullscreen() {
+    if (this.nativeVideoFs || this.isElementFullscreen) {
+      await this.exitFullscreen();
+      return;
+    }
+    const ok = await this.enterFullscreen();
+    if (!ok && !this.isElementFullscreen && !this.nativeVideoFs) {
+      this._showToast(this.app.s().fullscreenUnsupported);
+    }
+  }
+
+  _paintFullscreen() {
+    if (!this.fsBtn) return;
+    const s = this.app.s();
+    const on = this.isElementFullscreen || this.nativeVideoFs;
+    this.fsBtn.innerHTML = icon(on ? 'fullscreen-exit' : 'fullscreen', 19);
+    this.fsBtn.setAttribute('aria-label', on ? s.exitFullscreen : s.fullscreen);
+    this.fsBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+  }
+
+  // ---- السطوع (داخل المشغّل بس) ----
 
   _applyBrightness() {
     const dim = clamp(1 - this.brightness, 0, 0.99);
@@ -810,19 +986,102 @@ export class Player {
     this._paintBrightnessLive();
   }
 
-  /** صوت المشغّل بنسبة مئوية (0...100). على iOS مش متاح (بيتحكم فيه أزرار الجهة). */
+  // ---- محرك الصوت: تحكم كامل + تعزيز لحد 300% + تلاشي ----
+
+  _maxVolumePct() {
+    return this.audio ? Math.round(MAX_VOLUME * 100) : 100;
+  }
+
+  _initAudio() {
+    if (this.audioState !== 'idle') return;
+    this.audioState = 'failed';
+    let ctx = null;
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) throw new Error('no-webaudio');
+      // على iOS 17+: نخلي جلسة الصوت "تشغيل وسائط" عشان الصوت يشتغل زي أي فيديو.
+      try {
+        if (navigator.audioSession && !this.nativeVolumeSupported) navigator.audioSession.type = 'playback';
+      } catch (_) { /* ignore */ }
+      ctx = new AC();
+      const source = ctx.createMediaElementSource(this.vid);
+      const gain = ctx.createGain();
+      const limiter = ctx.createDynamicsCompressor();
+      // Limiter خفيف: مبيغيّرش الصوت العادي، بس بيمنع التشويش/التقطيع وقت التعزيز.
+      limiter.threshold.value = -3;
+      limiter.knee.value = 3;
+      limiter.ratio.value = 16;
+      limiter.attack.value = 0.002;
+      limiter.release.value = 0.25;
+      gain.gain.value = 1;
+      source.connect(gain);
+      gain.connect(limiter);
+      limiter.connect(ctx.destination);
+      this.audio = { ctx, source, gain, limiter };
+      this.audioState = 'ready';
+      this.volumeSupported = true;
+      try { this.vid.volume = 1; } catch (_) { /* ignore */ }
+      this._resumeAudio();
+      this._applyVolumeNow();
+    } catch (_) {
+      if (ctx) { try { const p = ctx.close(); if (p && p.catch) p.catch(() => {}); } catch (_) { /* ignore */ } }
+      this.audio = null;
+      this.audioState = 'failed';
+      this.volumeSupported = this.nativeVolumeSupported;
+      if (!this.nativeVolumeSupported) {
+        // مفيش أي طريقة للتحكم في الصوت: نعرض القيمة الأصلية.
+        this.volume = 1;
+      } else if (this.volume > 1) {
+        this.volume = 1;
+      }
+    }
+  }
+
+  _resumeAudio() {
+    if (!this.audio) return;
+    try {
+      if (this.audio.ctx.state === 'suspended') {
+        const p = this.audio.ctx.resume();
+        if (p && typeof p.catch === 'function') p.catch(() => {});
+      }
+    } catch (_) { /* ignore */ }
+  }
+
+  _closeAudio() {
+    const a = this.audio;
+    this.audio = null;
+    this.audioState = 'idle';
+    if (!a) return;
+    try { a.source.disconnect(); } catch (_) { /* ignore */ }
+    try { a.gain.disconnect(); } catch (_) { /* ignore */ }
+    try { a.limiter.disconnect(); } catch (_) { /* ignore */ }
+    try { const p = a.ctx.close(); if (p && typeof p.catch === 'function') p.catch(() => {}); } catch (_) { /* ignore */ }
+  }
+
+  /** صوت المشغّل بنسبة مئوية (0...300). */
   setVolumePct(pct) {
-    const value = clamp(pct / 100, 0, 1);
+    if (!this.volumeSupported) return;
+    const maxPct = this._maxVolumePct();
+    const safe = Number.isFinite(Number(pct)) ? Number(pct) : 100;
+    const value = clamp(safe / 100, 0, maxPct / 100);
     this.volume = value;
-    if (value > 0.005) this.lastNonZeroVolume = value;
+    // الكتم المؤقت مش بيتحفظ؛ بنحفظ آخر مستوى مسموع عشان الجلسة الجاية تبدأ بصوت.
+    if (value > 0.005) {
+      this.lastNonZeroVolume = value;
+      this.app.setPlaybackPref('volume', value);
+    }
     this._applyVolumeNow();
     this._paintVolumeLive();
   }
 
   toggleMute() {
     if (!this.volumeSupported) return;
-    if (this.volume <= 0.005) this.setVolumePct(this.lastNonZeroVolume * 100);
-    else this.setVolumePct(0);
+    if (this.volume <= 0.005) {
+      const restore = clamp(this.lastNonZeroVolume || 1, 0.05, this._maxVolumePct() / 100);
+      this.setVolumePct(restore * 100);
+    } else {
+      this.setVolumePct(0);
+    }
   }
 
   _applyVolumeNow() {
@@ -830,9 +1089,17 @@ export class Player {
     const fade = this.fadeEnabled && this.timerTotalMs > 0 && this.remainingMs < FADE_WINDOW_MS
       ? clamp(this.remainingMs / FADE_WINDOW_MS, 0, 1)
       : 1;
-    const target = clamp(this.volume * fade, 0, 1);
-    if (!this.volumeSupported) return;
-    try { this.vid.volume = target; } catch (_) { /* مش مدعوم */ }
+    const target = clamp(this.volume * fade, 0, MAX_VOLUME);
+
+    if (this.audio) {
+      // الصوت كله بيمر على الـ GainNode (بيشتغل على الآيفون كمان).
+      try { if (this.vid.volume !== 1) this.vid.volume = 1; } catch (_) { /* ignore */ }
+      try { this.audio.gain.gain.value = target; } catch (_) { /* ignore */ }
+      return;
+    }
+
+    if (!this.nativeVolumeSupported) return;
+    try { this.vid.volume = clamp(target, 0, 1); } catch (_) { /* مش مدعوم */ }
   }
 
   // -------------------------------------------------------------------------
@@ -960,22 +1227,31 @@ export class Player {
         <input type="range" id="tp-bright" class="gold" min="1" max="100" step="1" value="${pct}" aria-label="${esc(s.brightness)}">
         <div class="preset-row">
           ${BRIGHTNESS_PRESETS.map((value) => `<button class="chip gold${Math.abs(pct - value) <= 2.5 ? ' selected' : ''}" type="button" data-pct="${value}">${esc(value === 2 ? s.presetVeryLow : value === 15 ? s.presetLow : value === 45 ? s.presetMedium : s.presetMax)}</button>`).join('')}
-        </div>`;
+        </div>
+        <div class="tp-note">${esc(s.brightnessNote)}</div>`;
       const slider = this.panelEl.querySelector('#tp-bright');
       if (slider) paintRange(slider);
     } else if (this.activeTool === 'volume') {
+      const maxPct = this._maxVolumePct();
       const pct = Math.round(this.volume * 100);
       const muted = this.volume <= 0.005;
       const disabled = this.volumeSupported ? '' : 'disabled';
+      const presets = VOLUME_PRESETS.filter((v) => v <= maxPct);
       this.panelEl.innerHTML = `
         <div class="tp-title">${icon(muted || !this.volumeSupported ? 'volume-mute' : 'volume', 17)}<span>${esc(s.volume)}</span><span class="tv" id="tp-val">${pct}%</span></div>
-        <input type="range" id="tp-vol" min="0" max="100" step="1" value="${pct}" aria-label="${esc(s.volume)}" ${disabled}>
+        <input type="range" id="tp-vol" min="0" max="${maxPct}" step="5" value="${Math.min(pct, maxPct)}" aria-label="${esc(s.volume)}" ${disabled}>
+        <div class="preset-row vol-presets">
+          ${presets.map((v) => {
+            const on = Math.abs(pct - v) <= 2.5;
+            return `<button class="chip${on ? ' selected' : ''}" type="button" data-vol="${v}" aria-pressed="${on ? 'true' : 'false'}" ${disabled}>${v}%</button>`;
+          }).join('')}
+        </div>
         <div class="mute-row">
           <button class="chip${muted ? ' selected' : ''}" type="button" id="tp-mute" ${disabled}>
             ${icon(muted ? 'volume' : 'volume-mute', 15)}<span id="tp-mute-text">${esc(muted ? s.unmute : s.mute)}</span>
           </button>
         </div>
-        ${!this.volumeSupported ? `<div class="tp-note">${esc(s.iosVolShort)}</div>` : ''}`;
+        ${!this.volumeSupported ? `<div class="tp-note">${esc(s.iosVolShort)}</div>` : (this.audio ? `<div class="tp-note">${esc(s.volBoostNote)}</div>` : '')}`;
       const slider = this.panelEl.querySelector('#tp-vol');
       if (slider) paintRange(slider);
     }
@@ -998,13 +1274,19 @@ export class Player {
   _paintVolumeLive() {
     if (this.activeTool !== 'volume') { this._paintTools(); return; }
     const pct = Math.round(this.volume * 100);
+    const maxPct = this._maxVolumePct();
     const muted = this.volume <= 0.005;
     const slider = this.panelEl.querySelector('#tp-vol');
     const val = this.panelEl.querySelector('#tp-val');
     const muteBtn = this.panelEl.querySelector('#tp-mute');
     const titleIcon = this.panelEl.querySelector('.tp-title .ic');
-    if (slider) { slider.value = String(pct); paintRange(slider); }
+    if (slider) { slider.max = String(maxPct); slider.value = String(Math.min(pct, maxPct)); paintRange(slider); }
     if (val) val.textContent = `${pct}%`;
+    this.panelEl.querySelectorAll('[data-vol]').forEach((btn) => {
+      const on = Math.abs(pct - Number(btn.dataset.vol)) <= 2.5;
+      btn.classList.toggle('selected', on);
+      btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    });
     if (muteBtn) {
       muteBtn.classList.toggle('selected', muted);
       const txt = muteBtn.querySelector('#tp-mute-text');
@@ -1012,7 +1294,7 @@ export class Player {
       const ic = muteBtn.querySelector('.ic');
       if (ic) ic.outerHTML = icon(muted ? 'volume' : 'volume-mute', 15);
     }
-    if (titleIcon) titleIcon.outerHTML = icon(muted ? 'volume-mute' : 'volume', 17);
+    if (titleIcon) titleIcon.outerHTML = icon(muted || !this.volumeSupported ? 'volume-mute' : 'volume', 17);
     this._paintTools();
   }
 
@@ -1045,7 +1327,8 @@ export class Player {
 
   _paintFit() {
     const s = this.app.s();
-    this.fitBtn.innerHTML = `${icon(this.zoomToFill ? 'contract' : 'expand', 19)}<span class="tv">${esc(this.zoomToFill ? s.fitZoom : s.fitContain)}</span>`;
+    // النص بيوصف اللي هيحصل لما تدوس: "تكبير" (يكبّر ويملا الشاشة) أو "احتواء" (يرجع الفيديو كامل).
+    this.fitBtn.innerHTML = `${icon(this.zoomToFill ? 'zoom-out' : 'zoom-in', 19)}<span class="tv">${esc(this.zoomToFill ? s.fitContain : s.fitZoom)}</span>`;
   }
 
   _paintSpeed() {
@@ -1058,12 +1341,15 @@ export class Player {
     if (!this.root) return;
     const s = this.app.s();
     const muted = this.volume <= 0.005;
+    const boosted = this.volume > 1.005;
     this._paintFit();
     this._paintSpeed();
     this.brightBtn.innerHTML = `${icon('sun', 19)}<span class="tv">${esc(s.brightness)}</span>`;
-    this.volBtn.innerHTML = `${icon(muted || !this.volumeSupported ? 'volume-mute' : 'volume', 19)}<span class="tv">${esc(s.volume)}</span>`;
+    const volText = boosted ? `${Math.round(this.volume * 100)}%` : s.volume;
+    this.volBtn.innerHTML = `${icon(muted || !this.volumeSupported ? 'volume-mute' : 'volume', 19)}<span class="tv">${esc(volText)}</span>`;
     this.brightBtn.classList.toggle('active', this.activeTool === 'brightness');
     this.volBtn.classList.toggle('active', this.activeTool === 'volume');
+    this.volBtn.classList.toggle('boosted', boosted);
   }
 
   _paintTimer() {
@@ -1108,6 +1394,7 @@ export class Player {
     clearTimeout(this.hideTimer); this.hideTimer = 0;
     clearTimeout(this.hintTimer); this.hintTimer = 0;
     clearTimeout(this.singleTapTimer); this.singleTapTimer = 0;
+    clearTimeout(this.boHintTimer); this.boHintTimer = 0;
     this._stopRaf();
     this._closeToolPanel();
 
@@ -1115,19 +1402,41 @@ export class Player {
     try { v.pause(); } catch (_) { /* ignore */ }
     this._releaseObjectUrl();
     try { v.removeAttribute('src'); v.load(); } catch (_) { /* ignore */ }
+    // لو كنا في مشغّل الفيديو الأصلي على الآيفون، نرجع للصفحة عشان شاشة النهاية/التعتيم تظهر.
+    if (this.nativeVideoFs) {
+      this.nativeVideoFs = false;
+      try { if (typeof v.webkitExitFullscreen === 'function') v.webkitExitFullscreen(); } catch (_) { /* ignore */ }
+    }
 
     this._paintLoading();
-    this._updateMediaSessionState('paused');
+    this._updateMediaSessionState('none');
+    // أهم خطوة للقفل: نسيب Wake Lock عشان الشاشة ترجع تقفل لوحدها (Auto-Lock).
     this._releaseWakeLock();
 
     if (this.lockAtEnd) {
+      // نخرج من ملء الشاشة كمان عشان النظام يقدر يقفل الجهاز بشكل طبيعي (Auto-Lock).
+      if (this.isElementFullscreen) this.exitFullscreen();
       this.blackout = true;
       this.blackoutEl.hidden = false;
+      this.blackoutEl.classList.remove('show-hint');
       this.root.classList.add('controls-hidden');
       this.endedEl.hidden = true;
+      if (this.blackoutHint) {
+        this.blackoutHint.textContent = this.app.s().lockHint;
+        // نظهر التلميح ثواني بسيطة وبعدها الشاشة تبقى سودة خالص لحد ما تقفل.
+        requestAnimationFrame(() => {
+          if (!this.blackout || !this.blackoutEl) return;
+          this.blackoutEl.classList.add('show-hint');
+        });
+        this.boHintTimer = setTimeout(() => {
+          this.boHintTimer = 0;
+          if (this.blackoutEl) this.blackoutEl.classList.remove('show-hint');
+        }, 3600);
+      }
     } else {
       this.blackout = false;
       this.blackoutEl.hidden = true;
+      this.blackoutEl.classList.remove('show-hint');
       this._showEndedOverlay();
     }
   }
@@ -1141,6 +1450,8 @@ export class Player {
   dismissBlackout() {
     if (!this.blackout) return;
     this.blackout = false;
+    clearTimeout(this.boHintTimer); this.boHintTimer = 0;
+    this.blackoutEl.classList.remove('show-hint');
     this.blackoutEl.hidden = true;
     if (this.ended) this._showEndedOverlay();
   }
@@ -1247,6 +1558,7 @@ export class Player {
     this.fwd10Btn.setAttribute('aria-label', s.forward10);
     this.seek.setAttribute('aria-label', s.videoPosition);
     this._paintHint();
+    this._paintFullscreen();
     this._paintMeta();
     this._paintTimer();
     this._paintProgressUi(this.progressMs);
@@ -1267,8 +1579,11 @@ export class Player {
     clearTimeout(this.hideTimer); this.hideTimer = 0;
     clearTimeout(this.hintTimer); this.hintTimer = 0;
     clearTimeout(this.singleTapTimer); this.singleTapTimer = 0;
+    clearTimeout(this.boHintTimer); this.boHintTimer = 0;
     this._stopRaf();
     this._releaseWakeLock();
+    // نخرج من ملء الشاشة ونقفل محرك الصوت قبل ما نمشي.
+    this.exitFullscreen();
 
     const v = this.vid;
     if (v) {
@@ -1282,15 +1597,20 @@ export class Player {
       v.removeEventListener('ended', this.onEnded);
       v.removeEventListener('error', this.onError);
       v.removeEventListener('timeupdate', this.onTimeUpdate);
+      v.removeEventListener('webkitbeginfullscreen', this.onNativeFsBegin);
+      v.removeEventListener('webkitendfullscreen', this.onNativeFsEnd);
       try { v.pause(); } catch (_) { /* ignore */ }
       try { v.removeAttribute('src'); v.load(); } catch (_) { /* ignore */ }
     }
+    this._closeAudio();
     window.removeEventListener('pointerup', this.onSeekRelease);
     window.removeEventListener('touchend', this.onSeekRelease);
     window.removeEventListener('pointercancel', this.onSeekRelease);
     window.removeEventListener('pagehide', this.onPageHide);
     document.removeEventListener('visibilitychange', this.onVisibility);
     document.removeEventListener('keydown', this.onKeyDown);
+    document.removeEventListener('fullscreenchange', this.onFullscreenChange);
+    document.removeEventListener('webkitfullscreenchange', this.onFullscreenChange);
 
     if (this.ms) {
       try {

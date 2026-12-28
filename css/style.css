@@ -105,6 +105,13 @@ img, svg { display: block; }
 @media (min-width: 620px) {
   #app { border-inline: 1px solid rgba(255, 255, 255, .05); box-shadow: 0 0 80px rgba(0, 0, 0, .6); }
 }
+/* وقت التشغيل المشغّل بياخد الشاشة كلها (مش عمود الموبايل بعرض 560px). */
+body.player-open #app {
+  max-width: none;
+  border-inline: none;
+  box-shadow: none;
+}
+html:fullscreen, html:-webkit-full-screen { background: #000; }
 
 .screen {
   position: absolute;
@@ -1039,8 +1046,10 @@ img, svg { display: block; }
    -------------------------------------------------------------------------- */
 
 #screen-player {
+  position: fixed;
+  inset: 0;
   background: #000;
-  z-index: 40;
+  z-index: 60;
   animation: fade-in .2s ease both;
 }
 .player-root {
@@ -1211,6 +1220,8 @@ img, svg { display: block; }
 .tool-btn:active { background: rgba(255, 255, 255, .08); }
 .tool-btn.active { background: rgba(139, 108, 255, .24); color: #fff; }
 .tool-btn .tv { direction: ltr; }
+.tool-btn.boosted { color: var(--gold); }
+.tool-btn.boosted .tv { font-weight: 800; }
 
 .tool-panel {
   position: absolute;
@@ -1235,6 +1246,7 @@ img, svg { display: block; }
 .tool-panel .tp-title .ic { color: var(--gold); }
 .tool-panel .preset-row { display: flex; gap: 6px; margin-top: 8px; }
 .tool-panel .preset-row .chip { flex: 1; min-height: 38px; padding: 0 4px; font-size: 12px; }
+.tool-panel .preset-row.vol-presets .chip { direction: ltr; font-weight: 800; font-size: 12.5px; }
 .tool-panel .tp-note { margin-top: 8px; font-size: 11.5px; color: var(--text2); line-height: 1.55; }
 .tool-panel .mute-row { display: flex; align-items: center; gap: 10px; margin-top: 8px; }
 .tool-panel .mute-row .chip { flex: 1; min-height: 40px; }
@@ -1291,9 +1303,25 @@ img, svg { display: block; }
   position: absolute;
   inset: 0;
   z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 28px;
   background: #000;
   cursor: pointer;
 }
+.player-blackout .bo-hint {
+  opacity: 0;
+  transform: translateY(4px);
+  transition: opacity 1.1s ease, transform 1.1s ease;
+  color: rgba(244, 241, 255, .42);
+  font-size: 12.5px;
+  font-weight: 700;
+  line-height: 1.7;
+  text-align: center;
+  pointer-events: none;
+}
+.player-blackout.show-hint .bo-hint { opacity: 1; transform: none; }
 
 .player-ended {
   position: absolute;

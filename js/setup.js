@@ -1,6 +1,6 @@
 // شاشة إعداد التشغيل: الفيديوهات المفعلة، قص المقاطع، وضع التكرار، مؤقت النوم، التلاشي وقفل الشاشة.
 
-import { $, esc, formatDuration, icon, normalizeDigits } from './util.js';
+import { $, esc, formatDuration, icon, normalizeDigits, isIOS } from './util.js';
 import { TIMER_PRESETS, CUSTOM_QUICK } from './constants.js';
 
 const TRIM_MIN_MS = 500;
@@ -188,7 +188,10 @@ export function renderSetup(app) {
         ${!app.volumeSupported ? `
           <div class="info-note warn" style="margin-top:8px">
             ${icon('volume-mute', 15)}<span>${esc(s.iosFadeNote)}</span>
-          </div>` : ''}
+          </div>` : (isIOS() ? `
+          <div class="info-note" style="margin-top:8px">
+            ${icon('volume', 15)}<span>${esc(s.iosAudioNote)}</span>
+          </div>` : '')}
 
         <div class="setup-divider"></div>
 

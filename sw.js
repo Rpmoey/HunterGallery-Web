@@ -1,7 +1,7 @@
 // Service Worker: يخلي التطبيق يفتح من غير إنترنت (هيكل الصفحة + الأكواد + الأيقونات + الخطوط).
 // فيديوهات المستخدم مش هنا: دي محفوظة في IndexedDB على جهازه ومش بتترفع لأي سيرفر.
 
-const CACHE_NAME = 'huntergallery-web-v1';
+const CACHE_NAME = 'huntergallery-web-v2';
 
 const APP_SHELL = [
   './',
